@@ -1,0 +1,46 @@
+{
+  "stages": [
+    {
+      "lot": "MIX-104",
+      "stage": "01-blend",
+      "measurements": {
+        "inputs": [
+          {"id": "dry-base", "mass": {"amount": "10", "unit": "kg"}},
+          {"id": "additive", "mass": {"amount": "500", "unit": "g"}}
+        ],
+        "outputs": [{"id": "blended", "mass": {"amount": "10.1", "unit": "kg"}}],
+        "planned_waste": [{"id": "reserved-sample", "mass": {"amount": "100", "unit": "g"}}],
+        "scrap": [{"id": "line-cleanout", "mass": {"amount": "300", "unit": "g"}}]
+      },
+      "balance_tolerance": {"amount": "20", "unit": "g"},
+      "yield_target_bps": 9620,
+      "yield_tolerance_bps": 30
+    },
+    {
+      "lot": "MIX-104",
+      "stage": "02-pack",
+      "measurements": {
+        "inputs": [{"id": "blend", "mass": {"amount": "10.1", "unit": "kg"}}],
+        "outputs": [{"id": "boxed", "mass": {"amount": "9.4", "unit": "kg"}}],
+        "planned_waste": [],
+        "scrap": [{"id": "damaged", "mass": {"amount": "100", "unit": "g"}}]
+      },
+      "balance_tolerance": {"amount": "20", "unit": "g"},
+      "yield_target_bps": 9800,
+      "yield_tolerance_bps": 30
+    },
+    {
+      "lot": "MIX-105",
+      "stage": "01-blend",
+      "measurements": {
+        "inputs": [{"id": "base", "mass": {"amount": "5.3", "unit": "kg"}}],
+        "outputs": [{"id": "blended", "mass": {"amount": "5.2", "unit": "kg"}}],
+        "planned_waste": [],
+        "scrap": [{"id": "spillage", "mass": null}]
+      },
+      "balance_tolerance": {"amount": "20", "unit": "g"},
+      "yield_target_bps": 9800,
+      "yield_tolerance_bps": 30
+    }
+  ]
+}

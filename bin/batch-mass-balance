@@ -1,0 +1,164 @@
+#!/usr/bin/env perl
+use v5.30;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use JSON::PP ();
+use Math::BigInt;
+use Getopt::Long qw(GetOptions);
+
+my @groups = qw(inputs outputs planned_waste scrap);
+my %unit_mg = (mg => 1, g => 1_000, kg => 1_000_000);
+my $json = JSON::PP->new->canonical->utf8;
+my ($as_json, $help);
+Getopt::Long::Configure('no_auto_abbrev', 'no_ignore_case');
+sub usage { "Usage: batch-mass-balance [--json] FILE.json\n       batch-mass-balance --help\n" }
+
+sub fail ($message) { die "$message\n" }
+sub fields ($obj, $ctx, @wanted) {
+    fail("$ctx: expected an object") unless ref($obj) eq 'HASH';
+    my %wanted = map { $_ => 1 } @wanted;
+    for my $field (@wanted) {
+        fail("$ctx: missing '$field'") unless exists $obj->{$field};
+    }
+    for my $field (sort keys %$obj) {
+        fail("$ctx: unexpected '$field'") unless $wanted{$field};
+    }
+}
+sub array ($value, $ctx) {
+    fail("$ctx: expected an array") unless ref($value) eq 'ARRAY';
+    return @$value;
+}
+sub str ($value) {
+    return defined($value) && !ref($value) && $json->allow_nonref->encode($value) =~ /\A"/;
+}
+sub id ($value, $ctx) {
+    fail("$ctx: expected an identifier of 1–80 ASCII letters, digits, dots, dashes or underscores")
+        unless str($value) && $value =~ /\A[A-Za-z0-9_.-]{1,80}\z/;
+    return $value;
+}
+sub mass ($value, $ctx) {
+    fields($value, $ctx, qw(amount unit));
+    my ($amount, $unit) = @$value{qw(amount unit)};
+    fail("$ctx: unit must be mg, g, or kg") unless str($unit) && exists $unit_mg{$unit};
+    fail("$ctx: amount must be a nonnegative decimal string (up to 18 whole and 6 fractional digits)")
+        unless str($amount) && $amount =~ /\A(0|[1-9][0-9]{0,17})(?:\.([0-9]{1,6}))?\z/;
+    my ($whole, $frac) = ($1, $2 // '');
+    my $denom = 10 ** length($frac);
+    my $scaled = Math::BigInt->new($whole . $frac)->bmul($unit_mg{$unit});
+    fail("$ctx: amount cannot be represented in whole milligrams")
+        unless $scaled->copy->bmod($denom)->is_zero;
+    $scaled->bdiv($denom);
+    return $scaled;
+}
+sub bps ($n, $ctx) {
+    fail("$ctx: expected a number from 0 to 10000 (basis points)")
+        unless defined($n) && !ref($n) && !str($n) && $n =~ /\A(?:0|[1-9][0-9]{0,4})\z/ && $n <= 10_000;
+    return 0 + $n;
+}
+sub mg_string ($value) { return sprintf '%s', $value->bstr; }
+sub row ($entry, $n) {
+    my $ctx = "stages[$n]";
+    fields($entry, $ctx, qw(lot stage measurements balance_tolerance yield_target_bps yield_tolerance_bps));
+    my ($lot, $stage) = map { id($entry->{$_}, "$ctx.$_") } qw(lot stage);
+    my $tol = mass($entry->{balance_tolerance}, "$ctx.balance_tolerance");
+    my ($target, $yield_tol) = map { bps($entry->{$_}, "$ctx.$_") } qw(yield_target_bps yield_tolerance_bps);
+    fields($entry->{measurements}, "$ctx.measurements", @groups);
+    my (%totals, @unknown, %seen);
+    for my $group (@groups) {
+        my @items = array($entry->{measurements}{$group}, "$ctx.measurements.$group");
+        fail("$ctx.measurements.inputs: at least one input required") if $group eq 'inputs' && !@items;
+        my $sum = Math::BigInt->bzero;
+        my $missing = 0;
+        for my $i (0..$#items) {
+            my $mctx = "$ctx.measurements.$group" . "[$i]";
+            my $item = $items[$i];
+            fields($item, $mctx, qw(id mass));
+            my $mid = id($item->{id}, "$mctx.id");
+            fail("$mctx: duplicate measurement id '$mid'") if $seen{$mid}++;
+            if (!defined $item->{mass}) {
+                push @unknown, { group => $group, id => $mid };
+                $missing++;
+            } else {
+                $sum->badd(mass($item->{mass}, "$mctx.mass"));
+            }
+        }
+        $totals{$group} = $missing ? undef : $sum;
+    }
+    my ($variance, $yield);
+    my ($balance_status, $yield_status) = ('unknown', 'unknown');
+    if (!@unknown) {
+        $variance = $totals{inputs}->copy;
+        $variance->bsub($totals{$_}) for qw(outputs planned_waste scrap);
+        $balance_status = $variance->copy->babs->bcmp($tol) <= 0 ? 'within_tolerance' : 'out_of_tolerance';
+    }
+    if (defined $totals{inputs} && defined $totals{outputs}) {
+        if ($totals{inputs}->is_zero) {
+            $yield_status = 'zero_input';
+        } else {
+            my $numerator = $totals{outputs}->copy->bmul(10_000);
+            my $baseline = $totals{inputs}->copy->bmul($target);
+            my $allowed = $totals{inputs}->copy->bmul($yield_tol);
+            $yield_status = $numerator->copy->bsub($baseline)->babs->bcmp($allowed) <= 0 ? 'within_tolerance' : 'out_of_tolerance';
+            my $floor = $numerator->copy->bdiv($totals{inputs});
+            $yield = mg_string($floor);
+        }
+    }
+    my $status = (grep { $_ eq 'out_of_tolerance' } ($balance_status, $yield_status)) ? 'variance'
+        : (grep { $_ ne 'within_tolerance' } ($balance_status, $yield_status)) ? 'needs_measurement'
+        : 'balanced';
+    return {
+        lot => $lot, stage => $stage, status => $status,
+        totals_mg => { map { $_ => defined $totals{$_} ? mg_string($totals{$_}) : undef } @groups },
+        variance_mg => defined $variance ? mg_string($variance) : undef,
+        balance_status => $balance_status, balance_tolerance_mg => mg_string($tol),
+        yield_bps_floor => $yield, yield_status => $yield_status,
+        yield_target_bps => $target, yield_tolerance_bps => $yield_tol,
+        unknown => \@unknown,
+    };
+}
+sub main {
+    GetOptions('json' => \$as_json, 'help' => \$help) or fail(usage());
+    if ($help) { print usage(); return 0 }
+    fail(usage()) unless @ARGV == 1;
+    open my $fh, '<:raw', $ARGV[0] or fail("Cannot open input: $!");
+    my $raw = '';
+    while (1) {
+        my $count = read($fh, my $chunk, 65_536);
+        fail("Cannot read input: $!") unless defined $count;
+        last unless $count;
+        $raw .= $chunk;
+        fail("Input exceeds 16 MiB") if length($raw) > 16 * 1024 * 1024;
+    }
+    close $fh;
+    my $data = eval { $json->decode($raw) };
+    fail("Invalid JSON input") if $@;
+    fields($data, 'document', 'stages');
+    my @stages = array($data->{stages}, 'stages');
+    fail("stages: expected at least one lot/stage") unless @stages;
+    my (%seen, @rows);
+    for my $i (0..$#stages) {
+        my $r = row($stages[$i], $i);
+        fail("stages[$i]: duplicate lot/stage '$r->{lot}/$r->{stage}'") if $seen{$r->{lot}}{$r->{stage}}++;
+        push @rows, $r;
+    }
+    @rows = sort { $a->{lot} cmp $b->{lot} || $a->{stage} cmp $b->{stage} } @rows;
+    my %counts = map { $_ => 0 } qw(balanced variance needs_measurement);
+    $counts{$_->{status}}++ for @rows;
+    if ($as_json) {
+        print $json->pretty->encode({ summary => \%counts, stages => \@rows });
+    } else {
+        for my $r (@rows) {
+            printf "%s/%s: %s; balance=%s (%s mg residual); yield=%s (%s bp, floored)\n",
+                @$r{qw(lot stage status balance_status)}, $r->{variance_mg} // '?',
+                $r->{yield_status}, $r->{yield_bps_floor} // '?';
+            print "  Missing $_->{group}/$_->{id}\n" for @{$r->{unknown}};
+        }
+        printf "%d balanced, %d variance, %d need measurement\n", @counts{qw(balanced variance needs_measurement)};
+    }
+    return $counts{variance} || $counts{needs_measurement} ? 1 : 0;
+}
+my $status = eval { main() };
+if ($@) { print STDERR "batch-mass-balance: $@"; exit 2 }
+exit $status;
